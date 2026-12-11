@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "../lib/alb_log_exporter"
+require_relative "../lib/posthog_log_sender"
 
 RSpec.describe AlbLogExporter do
   subject(:exporter) { described_class.new(loggly_token: "faketoken") }
@@ -99,6 +100,57 @@ RSpec.describe AlbLogExporter do
         )
         .once
         .with(body: example_output)
+    end
+
+    context "with a PostHog sender" do
+      subject(:exporter) do
+        described_class.new(loggly_token: "faketoken", posthog_sender:)
+      end
+
+      let(:posthog_sender) { instance_double(PosthogLogSender) }
+
+      def event
+        {
+          "Records" => [
+            {
+              "s3" => {
+                "bucket" => { "name" => "dummybucket" },
+                "object" => { "key" => "filekey.log" }
+              }
+            }
+          ]
+        }
+      end
+
+      before do
+        stub_logger
+        stub_s3_get_object(
+          bucket: "dummybucket",
+          key: "filekey.log",
+          io: File.open("#{__dir__}/support/example.log")
+        )
+        stub_request(:post, /logs-01\.loggly\.com/)
+      end
+
+      it "sends the same parsed entries to PostHog as to Loggly" do
+        allow(posthog_sender).to receive(:send_entries)
+
+        exporter.process_event(event:)
+
+        expected = File.readlines("#{__dir__}/support/example.ndjson")
+                       .map { JSON.parse(_1) }
+        expect(posthog_sender).to have_received(:send_entries).with(expected)
+        expect(WebMock).to have_requested(:post, /loggly/).once
+      end
+
+      it "fails the event when PostHog refuses a batch" do
+        allow(posthog_sender).to receive(:send_entries)
+          .and_raise(PosthogLogSender::RequestFailed, "refused")
+
+        expect { exporter.process_event(event:) }
+          .to raise_error(/failed to process all files/)
+        expect(logger).to have_received(:error).with(/refused/)
+      end
     end
 
     it "extracts multiple log files from the event"

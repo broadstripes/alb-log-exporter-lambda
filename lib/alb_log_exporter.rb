@@ -7,24 +7,29 @@ require "net/http"
 require "aws-sdk-s3"
 require_relative "alb_log_parser"
 
-# Downloads log files from S3, parses them to JSON and sends them to Loggly
+# Downloads log files from S3, parses them to JSON and sends them to Loggly,
+# and to PostHog Logs when it is given a PosthogLogSender
 class AlbLogExporter
   LOGGLY_HOST = "logs-01.loggly.com"
 
-  def initialize(loggly_token:)
+  def initialize(loggly_token:, posthog_sender: nil)
     @logger = Logger.new($stdout)
     @loggly_token = loggly_token
+    @posthog_sender = posthog_sender
     @s3 = Aws::S3::Client.new
     @parser = AlbLogParser.new
   end
 
+  # A line that does not parse fails its whole file before anything is sent,
+  # so neither destination receives part of a file. When PostHog refuses a
+  # batch, the file fails after Loggly has received it, and the Lambda's
+  # retry sends the file to Loggly a second time.
   def process_event(event:)
     check_event!(event)
 
     success = true
     s3_objects(event["Records"]).each do |bucket, key|
-      file = fetch_log_file(bucket:, key:)
-      send_logs_to_loggly(file:)
+      process_file(bucket:, key:)
     rescue StandardError => e
       @logger.error(e.full_message)
       success = false
@@ -82,12 +87,22 @@ class AlbLogExporter
     end
   end
 
-  def send_logs_to_loggly(file:)
+  def process_file(bucket:, key:)
+    entries = parse_log_file(fetch_log_file(bucket:, key:))
+    send_logs_to_loggly(entries:)
+    @posthog_sender&.send_entries(entries)
+  end
+
+  def parse_log_file(file)
+    file.each_line.map { @parser.parse_line(_1) }
+  end
+
+  def send_logs_to_loggly(entries:)
     with_loggly_connection do |conn|
-      file.each_line.each_slice(1000) do |slice|
+      entries.each_slice(1000) do |slice|
         payload = +""
-        slice.each do |line|
-          payload << @parser.parse_line(line).to_json
+        slice.each do |entry|
+          payload << entry.to_json
           payload << "\n"
         end
 

@@ -66,25 +66,11 @@ class AlbLogParser
   }x
   FIELD_REGEX = /(?:(?:"[^"]+")|(?:[^ "]+))/
   DESIRED_FIELDS = %w[
-    request_type
-    timestamp
-    client_ip
-    target_ip
-    target
-    request_processing_time
-    target_processing_time
-    response_processing_time
-    elb_status_code
-    target_status_code
-    received_bytes
-    sent_bytes
-    request_method
-    request_url
-    request
-    user_agent
-    target_group_arn
-    request_creation_time
-    redirect_url
+    request_type timestamp client_ip target_ip target
+    request_processing_time target_processing_time response_processing_time
+    elb_status_code target_status_code received_bytes sent_bytes
+    request_method request_url request user_agent
+    target_group_arn trace_id request_creation_time redirect_url
   ].freeze
 
   def parse_line(input)

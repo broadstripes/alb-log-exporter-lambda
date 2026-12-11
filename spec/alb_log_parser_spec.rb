@@ -43,6 +43,7 @@ RSpec.describe AlbLogParser do
         "target_group_arn" =>
         "arn:aws:elasticloadbalancing:fake-region-3:123456789000:targetgroup/" \
         "AtlantisWeb",
+        "trace_id" => "Root=1-677c6de2-5d86e20c7d1a0967117a9bfb",
         "request_creation_time" => "2025-01-06T23:57:22.288000Z"
       }
 
@@ -82,6 +83,7 @@ RSpec.describe AlbLogParser do
         "request_url" => "https://29.29.29.29:443/",
         "user_agent" => "Evilbot",
         "target_group_arn" => "-",
+        "trace_id" => "Root=1-67b4e3db-1aa06a2f2ea8466d492f3e53",
         "request_creation_time" => "2025-02-18T19:47:39.417000Z"
       }
 
