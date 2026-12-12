@@ -13,9 +13,14 @@ jobs:
     steps:
     - name: Checkout
       uses: actions/checkout@v4
+    # The Lambda runs on public.ecr.aws/lambda/ruby:3.3, which AWS moves to each
+    # new 3.3 patch, so the tests use the latest 3.3 patch too rather than the
+    # exact version in .tool-versions. New runner images, such as Ubuntu 26.04,
+    # only have the latest patch of each Ruby series.
     - name: Setup Ruby
       uses: ruby/setup-ruby@v1
       with:
+        ruby-version: '3.3'
         bundler-cache: true
     - name: Run linter
       run: bin/rubocop
