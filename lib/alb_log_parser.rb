@@ -66,26 +66,21 @@ class AlbLogParser
   }x
   FIELD_REGEX = /(?:(?:"[^"]+")|(?:[^ "]+))/
   DESIRED_FIELDS = %w[
-    request_type
-    timestamp
-    client_ip
-    target_ip
-    target
-    request_processing_time
-    target_processing_time
-    response_processing_time
-    elb_status_code
-    target_status_code
-    received_bytes
-    sent_bytes
-    request_method
-    request_url
-    request
-    user_agent
-    target_group_arn
-    request_creation_time
-    redirect_url
+    request_type timestamp client_ip target_ip target
+    request_processing_time target_processing_time response_processing_time
+    elb_status_code target_status_code received_bytes sent_bytes
+    request_method request_url request user_agent
+    target_group_arn trace_id request_creation_time redirect_url
   ].freeze
+  # Each numeric field always gets the same type, so that PostHog receives one
+  # type per attribute. A value that is not a number, such as "-", stays text.
+  INTEGER_FIELDS = %w[
+    elb_status_code target_status_code received_bytes sent_bytes
+  ].freeze
+  FLOAT_FIELDS = %w[
+    request_processing_time target_processing_time response_processing_time
+  ].freeze
+  NUMBER_REGEX = /\A-?\d+(?:\.\d+)?\z/
 
   def parse_line(input)
     match_data = LOG_ENTRY_REGEX.match(input)
@@ -98,14 +93,15 @@ class AlbLogParser
   private
 
   def process_number_fields(hash)
-    hash.transform_values do |value|
-      case value
-      when /^-?\d+\.\d+$/
-        value.to_f
-      when /^-?[1-9]\d*$/
-        value.to_i
+    hash.to_h do |field, value|
+      next [field, value] unless NUMBER_REGEX.match?(value)
+
+      if INTEGER_FIELDS.include?(field)
+        [field, value.to_i]
+      elsif FLOAT_FIELDS.include?(field)
+        [field, value.to_f]
       else
-        value
+        [field, value]
       end
     end
   end

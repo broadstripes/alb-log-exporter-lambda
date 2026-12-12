@@ -7,24 +7,33 @@ require "net/http"
 require "aws-sdk-s3"
 require_relative "alb_log_parser"
 
-# Downloads log files from S3, parses them to JSON and sends them to Loggly
+# Downloads log files from S3, parses them to JSON and sends them to Loggly,
+# and to PostHog Logs when it is given a PosthogLogSender
 class AlbLogExporter
   LOGGLY_HOST = "logs-01.loggly.com"
 
-  def initialize(loggly_token:)
+  # The exporter parses and sends this many lines at a time, so its memory does
+  # not grow with the size of the file.
+  SLICE_SIZE = 1000
+
+  def initialize(loggly_token:, posthog_sender: nil)
     @logger = Logger.new($stdout)
     @loggly_token = loggly_token
+    @posthog_sender = posthog_sender
     @s3 = Aws::S3::Client.new
     @parser = AlbLogParser.new
   end
 
+  # Each slice of a file goes to Loggly and then to PostHog before the next
+  # slice is parsed. When a line does not parse or PostHog refuses a batch, the
+  # file fails, but whatever the Lambda had already sent stays in Loggly and
+  # PostHog, so the Lambda's retry sends those lines to them a second time.
   def process_event(event:)
     check_event!(event)
 
     success = true
     s3_objects(event["Records"]).each do |bucket, key|
-      file = fetch_log_file(bucket:, key:)
-      send_logs_to_loggly(file:)
+      process_file(bucket:, key:)
     rescue StandardError => e
       @logger.error(e.full_message)
       success = false
@@ -82,18 +91,24 @@ class AlbLogExporter
     end
   end
 
-  def send_logs_to_loggly(file:)
+  def process_file(bucket:, key:)
+    file = fetch_log_file(bucket:, key:)
     with_loggly_connection do |conn|
-      file.each_line.each_slice(1000) do |slice|
-        payload = +""
-        slice.each do |line|
-          payload << @parser.parse_line(line).to_json
-          payload << "\n"
-        end
-
-        send_to_loggly(conn:, payload:)
+      file.each_line.each_slice(SLICE_SIZE) do |lines|
+        entries = lines.map { @parser.parse_line(_1) }
+        send_to_loggly(conn:, payload: ndjson(entries))
+        @posthog_sender&.send_entries(entries)
       end
     end
+  end
+
+  def ndjson(entries)
+    payload = +""
+    entries.each do |entry|
+      payload << entry.to_json
+      payload << "\n"
+    end
+    payload
   end
 
   def with_loggly_connection
