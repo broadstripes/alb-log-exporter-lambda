@@ -106,4 +106,8 @@ module OtlpAccessLog
     end
     attributes
   end
+
+  # Callers use only record, export_request and target_group.
+  private_class_method :body, :severity, :unix_nanos, :parse_time,
+                       :attributes, :attribute, :resource_attributes
 end
