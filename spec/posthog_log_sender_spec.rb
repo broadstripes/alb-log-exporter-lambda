@@ -4,11 +4,14 @@ require "zlib"
 require_relative "../lib/posthog_log_sender"
 
 RSpec.describe PosthogLogSender do
-  subject(:sender) { described_class.new(routes:, logger:) }
+  subject(:sender) do
+    described_class.new(routes:, logger:, sleeper: ->(secs) { delays << secs })
+  end
 
-  let(:logger) { instance_double(Logger, info: nil) }
+  let(:logger) { instance_double(Logger, info: nil, warn: nil) }
   let(:endpoint) { "https://us.i.posthog.com/i/v1/logs" }
   let(:requests) { [] }
+  let(:delays) { [] }
   let(:routes) do
     {
       "default_token" => "phc_production",
@@ -96,12 +99,53 @@ RSpec.describe PosthogLogSender do
     expect(requests.map { Zlib.gunzip(_1.body).bytesize }).to all(be < 2_500)
   end
 
-  it "raises when PostHog refuses a batch" do
+  it "raises at once when PostHog refuses a batch" do
     stub_request(:post, endpoint).to_return(status: 400, body: "bad request")
 
     expect { sender.send_entries([entry("PhoenixWeb")]) }.to raise_error(
       PosthogLogSender::RequestFailed, /400 bad request/
     )
+    expect(WebMock).to have_requested(:post, endpoint).once
+  end
+
+  it "retries a rate limit, a server error and a timeout" do
+    stub_request(:post, endpoint)
+      .to_return(status: 429).then.to_timeout.then.to_return(status: 200)
+
+    sender.send_entries([entry("PhoenixWeb")])
+
+    expect(WebMock).to have_requested(:post, endpoint).times(3)
+    expect(delays).to eq([1, 2])
+  end
+
+  it "raises when the batch still fails after two retries" do
+    stub_request(:post, endpoint).to_return(status: 503, body: "busy")
+
+    expect { sender.send_entries([entry("PhoenixWeb")]) }.to raise_error(
+      PosthogLogSender::RequestFailed, /503 busy/
+    )
+    expect(WebMock).to have_requested(:post, endpoint).times(3)
+  end
+
+  it "raises the last timeout when every attempt times out" do
+    stub_request(:post, endpoint).to_timeout
+
+    expect { sender.send_entries([entry("PhoenixWeb")]) }
+      .to raise_error(Net::OpenTimeout)
+    expect(WebMock).to have_requested(:post, endpoint).times(3)
+  end
+
+  it "refuses routes that are not an object or lack a token" do
+    no_route_token = routes.merge(
+      "target_groups" => { "GrotonWeb" => { "environment" => "groton" } }
+    )
+
+    expect { described_class.new(routes: nil) }
+      .to raise_error(ArgumentError, /not a routes object/)
+    expect { described_class.new(routes: routes.except("default_token")) }
+      .to raise_error(ArgumentError, /no token for default_token/)
+    expect { described_class.new(routes: no_route_token) }
+      .to raise_error(ArgumentError, /no token for GrotonWeb/)
   end
 
   it "sends nothing when there are no entries" do

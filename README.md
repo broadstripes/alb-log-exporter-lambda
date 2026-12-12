@@ -20,7 +20,7 @@ The Lambda receives an S3 event for each access log file that a load balancer wr
 ## What PostHog receives
 Each line becomes one OpenTelemetry log record in the same format that ops-five's `services/crm/vector-posthog.yaml` uses for the CRM's own log lines. The record's resource attributes are `service.name`, always `alb`, and `deployment.environment.name`, the environment of the line's target group, which is left out for target groups the routes do not list. The body is the request method, URL and status code, such as `GET https://example.com:443/path 200`. The severity is ERROR for a 5xx status, WARN for a 4xx status, and INFO otherwise. Every parsed field except the timestamp becomes an attribute, and `target_group` holds the target group's name in place of its ARN. Fields the load balancer logged as `-` are left out.
 
-When PostHog refuses a batch, the Lambda raises, so the invocation fails and AWS retries it. The retry sends that file's lines to Loggly a second time.
+The Lambda parses and sends 1,000 lines at a time, each slice to Loggly and then to PostHog, so its memory does not grow with the size of the file. When PostHog answers a batch with 429 or a 5xx, or the request times out, the Lambda sends the batch again up to twice, waiting 1 and then 2 seconds. When a line does not parse, PostHog refuses a batch with any other status, or the third attempt fails too, the Lambda raises, so the invocation fails and AWS retries it. Whatever the Lambda had sent before the failure stays in Loggly and PostHog, so the retry sends those lines to them a second time.
 
 ## Useful commands
 Generating a concatenated gzip file:

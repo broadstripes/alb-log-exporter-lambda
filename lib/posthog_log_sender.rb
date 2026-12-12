@@ -30,10 +30,22 @@ class PosthogLogSender
   # stays under this many bytes of uncompressed JSON, as the Vector sink does.
   MAX_BATCH_BYTES = 1_000_000
 
-  def initialize(routes:, logger: Logger.new($stdout))
-    @default_token = routes.fetch("default_token")
+  # The seconds the sender waits before each retry of a batch, so it makes
+  # three attempts in all before it raises.
+  RETRY_DELAYS = [1, 2].freeze
+  TRANSIENT_ERRORS = [
+    Net::OpenTimeout, Net::ReadTimeout, Errno::ECONNRESET, EOFError
+  ].freeze
+
+  # `sleeper` waits the given number of seconds between retries; specs pass
+  # one that only records the delays.
+  def initialize(routes:, logger: Logger.new($stdout),
+                 sleeper: Kernel.method(:sleep))
+    validate!(routes)
+    @default_token = routes["default_token"]
     @target_groups = routes.fetch("target_groups", {})
     @logger = logger
+    @sleeper = sleeper
   end
 
   def send_entries(entries)
@@ -51,11 +63,34 @@ class PosthogLogSender
 
   private
 
+  # Raises when the routes are not an object or any route has no token, so a
+  # bad POSTHOG_ROUTES fails the Lambda as it starts, before it sends anything,
+  # rather than after Loggly has received part of a file.
+  def validate!(routes)
+    missing = missing_tokens(routes)
+    return if missing.empty?
+
+    raise ArgumentError, "POSTHOG_ROUTES has no token for #{missing.join(', ')}"
+  end
+
+  # The names of the routes whose token is missing or empty.
+  def missing_tokens(routes)
+    target_groups = routes.is_a?(Hash) && routes.fetch("target_groups", {})
+    unless target_groups.is_a?(Hash)
+      raise ArgumentError, "POSTHOG_ROUTES is not a routes object"
+    end
+
+    target_groups.transform_values { _1["token"] if _1.is_a?(Hash) }
+                 .merge("default_token" => routes["default_token"])
+                 .reject { |_, token| token.is_a?(String) && !token.empty? }
+                 .keys
+  end
+
   def route(entry)
     route = @target_groups[OtlpAccessLog.target_group(entry)]
     return [@default_token, nil] unless route
 
-    [route.fetch("token"), route["environment"]]
+    [route["token"], route["environment"]]
   end
 
   # Splits records into batches whose JSON stays under MAX_BATCH_BYTES, with
@@ -80,13 +115,37 @@ class PosthogLogSender
   end
 
   def post(http:, token:, body:)
-    response = http.request(request(token:, body:))
+    response = with_retries { http.request(request(token:, body:)) }
     unless response.is_a?(Net::HTTPSuccess)
       raise RequestFailed,
             "PostHog refused a batch: #{response.code} #{response.body}"
     end
 
     @logger.info("sent #{body.bytesize} bytes to posthog")
+  end
+
+  # Sends a request again when it timed out, lost its connection, or PostHog
+  # answered 429 or a 5xx, waiting RETRY_DELAYS seconds between attempts, and
+  # returns the last response. A short PostHog problem then costs a few seconds
+  # instead of failing the file, which would make AWS send the whole file to
+  # Loggly and PostHog again.
+  def with_retries
+    RETRY_DELAYS.each do |delay|
+      response = yield
+      return response unless retryable?(response)
+
+      @logger.warn("PostHog answered #{response.code}, retrying in #{delay}s")
+      @sleeper.call(delay)
+    rescue *TRANSIENT_ERRORS => e
+      @logger.warn("#{e.class} from PostHog, retrying in #{delay}s")
+      @sleeper.call(delay)
+    end
+    yield
+  end
+
+  def retryable?(response)
+    response.is_a?(Net::HTTPTooManyRequests) ||
+      response.is_a?(Net::HTTPServerError)
   end
 
   def request(token:, body:)

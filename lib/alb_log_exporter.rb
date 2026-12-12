@@ -12,6 +12,10 @@ require_relative "alb_log_parser"
 class AlbLogExporter
   LOGGLY_HOST = "logs-01.loggly.com"
 
+  # The exporter parses and sends this many lines at a time, so its memory does
+  # not grow with the size of the file.
+  SLICE_SIZE = 1000
+
   def initialize(loggly_token:, posthog_sender: nil)
     @logger = Logger.new($stdout)
     @loggly_token = loggly_token
@@ -20,10 +24,10 @@ class AlbLogExporter
     @parser = AlbLogParser.new
   end
 
-  # A line that does not parse fails its whole file before anything is sent,
-  # so neither destination receives part of a file. When PostHog refuses a
-  # batch, the file fails after Loggly has received it, and the Lambda's
-  # retry sends the file to Loggly a second time.
+  # Each slice of a file goes to Loggly and then to PostHog before the next
+  # slice is parsed. When a line does not parse or PostHog refuses a batch, the
+  # file fails, but whatever the Lambda had already sent stays in Loggly and
+  # PostHog, so the Lambda's retry sends those lines to them a second time.
   def process_event(event:)
     check_event!(event)
 
@@ -88,27 +92,23 @@ class AlbLogExporter
   end
 
   def process_file(bucket:, key:)
-    entries = parse_log_file(fetch_log_file(bucket:, key:))
-    send_logs_to_loggly(entries:)
-    @posthog_sender&.send_entries(entries)
-  end
-
-  def parse_log_file(file)
-    file.each_line.map { @parser.parse_line(_1) }
-  end
-
-  def send_logs_to_loggly(entries:)
+    file = fetch_log_file(bucket:, key:)
     with_loggly_connection do |conn|
-      entries.each_slice(1000) do |slice|
-        payload = +""
-        slice.each do |entry|
-          payload << entry.to_json
-          payload << "\n"
-        end
-
-        send_to_loggly(conn:, payload:)
+      file.each_line.each_slice(SLICE_SIZE) do |lines|
+        entries = lines.map { @parser.parse_line(_1) }
+        send_to_loggly(conn:, payload: ndjson(entries))
+        @posthog_sender&.send_entries(entries)
       end
     end
+  end
+
+  def ndjson(entries)
+    payload = +""
+    entries.each do |entry|
+      payload << entry.to_json
+      payload << "\n"
+    end
+    payload
   end
 
   def with_loggly_connection
