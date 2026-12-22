@@ -64,8 +64,7 @@ class PosthogLogSender
   private
 
   # Raises when the routes are not an object or any route has no token, so a
-  # bad POSTHOG_ROUTES fails the Lambda as it starts, before it sends anything,
-  # rather than after Loggly has received part of a file.
+  # bad POSTHOG_ROUTES fails the Lambda as it starts, before it sends anything.
   def validate!(routes)
     missing = missing_tokens(routes)
     return if missing.empty?
@@ -128,7 +127,7 @@ class PosthogLogSender
   # answered 429 or a 5xx, waiting RETRY_DELAYS seconds between attempts, and
   # returns the last response. A short PostHog problem then costs a few seconds
   # instead of failing the file, which would make AWS send the whole file to
-  # Loggly and PostHog again.
+  # PostHog again.
   def with_retries
     RETRY_DELAYS.each do |delay|
       response = yield

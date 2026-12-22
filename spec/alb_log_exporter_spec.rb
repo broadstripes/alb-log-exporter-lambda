@@ -4,7 +4,9 @@ require_relative "../lib/alb_log_exporter"
 require_relative "../lib/posthog_log_sender"
 
 RSpec.describe AlbLogExporter do
-  subject(:exporter) { described_class.new(loggly_token: "faketoken") }
+  subject(:exporter) { described_class.new(posthog_sender:) }
+
+  let(:posthog_sender) { instance_double(PosthogLogSender, send_entries: nil) }
 
   let(:logger_class) { class_double(Logger) }
   let(:logger) { instance_double(Logger, debug: nil, info: nil, error: nil) }
@@ -14,6 +16,10 @@ RSpec.describe AlbLogExporter do
   before do
     s3_client_class.as_stubbed_const
     allow(s3_client_class).to receive(:new).and_return(s3_client)
+  end
+
+  def example_entries
+    File.readlines("#{__dir__}/support/example.ndjson").map { JSON.parse(_1) }
   end
 
   def stub_logger
@@ -57,19 +63,12 @@ RSpec.describe AlbLogExporter do
         key: "filekey.log",
         io: File.open("#{__dir__}/support/example.log")
       )
-      stub_request(:post, /logs-01\.loggly\.com/)
 
       exporter.process_event(event: event)
 
       expect(logger).not_to have_received(:error)
-      example_output = File.read("#{__dir__}/support/example.ndjson")
-      expect(WebMock)
-        .to have_requested(
-          :post,
-          "https://logs-01.loggly.com/bulk/faketoken/tag/access_logs/"
-        )
-        .once
-        .with(body: example_output)
+      expect(posthog_sender)
+        .to have_received(:send_entries).once.with(example_entries)
     end
 
     it "processes a single compressed log file" do
@@ -89,26 +88,13 @@ RSpec.describe AlbLogExporter do
         key: "filekey.log.gz",
         io: File.open("#{__dir__}/support/example.log.gz")
       )
-      stub_request(:post, /logs-01\.loggly\.com/)
       exporter.process_event(event: event)
       expect(logger).not_to have_received(:error)
-      example_output = File.read("#{__dir__}/support/example.ndjson")
-      expect(WebMock)
-        .to have_requested(
-          :post,
-          "https://logs-01.loggly.com/bulk/faketoken/tag/access_logs/"
-        )
-        .once
-        .with(body: example_output)
+      expect(posthog_sender)
+        .to have_received(:send_entries).once.with(example_entries)
     end
 
-    context "with a PostHog sender" do
-      subject(:exporter) do
-        described_class.new(loggly_token: "faketoken", posthog_sender:)
-      end
-
-      let(:posthog_sender) { instance_double(PosthogLogSender) }
-
+    context "with a file it sends in slices" do
       def event
         {
           "Records" => [
@@ -129,37 +115,17 @@ RSpec.describe AlbLogExporter do
           key: "filekey.log",
           io: File.open("#{__dir__}/support/example.log")
         )
-        stub_request(:post, /logs-01\.loggly\.com/)
       end
 
-      it "sends the same parsed entries to PostHog as to Loggly" do
-        allow(posthog_sender).to receive(:send_entries)
-
-        exporter.process_event(event:)
-
-        expected = File.readlines("#{__dir__}/support/example.ndjson")
-                       .map { JSON.parse(_1) }
-        expect(posthog_sender).to have_received(:send_entries).with(expected)
-        expect(WebMock).to have_requested(:post, /loggly/).once
-      end
-
-      it "sends each slice to Loggly and then to PostHog" do
+      it "sends the file's lines in slices" do
         stub_const("AlbLogExporter::SLICE_SIZE", 2)
-        calls = []
-        stub_request(:post, /logs-01\.loggly\.com/).to_return do
-          calls << :loggly
-          { status: 200 }
-        end
-        allow(posthog_sender).to receive(:send_entries) do |entries|
-          calls << [:posthog, entries.size]
-        end
 
         exporter.process_event(event:)
 
-        expect(calls).to eq(
-          [:loggly, [:posthog, 2], :loggly, [:posthog, 2],
-           :loggly, [:posthog, 1]]
-        )
+        example_entries.each_slice(2) do |slice|
+          expect(posthog_sender)
+            .to have_received(:send_entries).once.with(slice)
+        end
       end
 
       it "sends the slices before a line that does not parse" do
@@ -169,11 +135,9 @@ RSpec.describe AlbLogExporter do
           bucket: "dummybucket", key: "filekey.log",
           io: StringIO.new([*lines[0, 2], "not a log line\n", *lines[2..]].join)
         )
-        allow(posthog_sender).to receive(:send_entries)
 
         expect { exporter.process_event(event:) }
           .to raise_error(/failed to process all files/)
-        expect(WebMock).to have_requested(:post, /loggly/).once
         expect(posthog_sender).to have_received(:send_entries).once
       end
 
